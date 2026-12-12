@@ -158,6 +158,28 @@ def _job_metadata(
     )
 
 
+def _kv_view(num_blocks: int = 16, block_len: int = 4096) -> memoryview:
+    """2D byte view shaped like a primary KV region (chunks × block)."""
+    return memoryview(bytearray(num_blocks * block_len)).cast(
+        "B", (num_blocks, block_len)
+    )
+
+
+def _fill_chunks(
+    view: memoryview, chunk_ids, value: int, *, prefix: bool = False
+) -> None:
+    """Overwrite destination chunks, as a peer write would.
+
+    `prefix` covers only the first half, leaving a token at the tail intact.
+    """
+    flat = view if view.ndim == 1 and view.format == "B" else view.cast("B")
+    block_len = view.strides[0]
+    for chunk_id in chunk_ids:
+        start = int(chunk_id) * block_len
+        length = block_len // 2 if prefix else block_len
+        flat[start : start + length] = bytes([value]) * length
+
+
 def _make_manager(lock: threading.Lock | None = None) -> P2PSecondaryTierManager:
     """Create a manager with stubbed __init__."""
     mgr = P2PSecondaryTierManager.__new__(P2PSecondaryTierManager)
@@ -170,6 +192,9 @@ def _make_manager(lock: threading.Lock | None = None) -> P2PSecondaryTierManager
     mgr._failed_req_ids = set()
     mgr._fetching = {}
     mgr._load_job_to_req_id = {}
+    mgr._load_witnesses = {}
+    mgr._primary_kv_view = _kv_view()
+    mgr._block_size_bytes = mgr._primary_kv_view.strides[0]
     mgr._sessions = {}
     mgr._reaped_sessions = []
     mgr._reconnect_backoff = {}
@@ -777,6 +802,8 @@ class TestPromotionLatency:
 
         p2p_tier.get_finished_jobs = capture_finished_jobs  # type: ignore[method-assign]
         p2p_tier.submit_load(job)
+        # The peer did write: overwrite the destination or the load is failed.
+        _fill_chunks(p2p_tier._primary_kv_view, job.chunk_ids, 0x3C)
         assert session.requests == [(42, "req-1")]
 
         tiering_manager._process_finished_jobs()
@@ -787,6 +814,109 @@ class TestPromotionLatency:
         assert stats is not None
         observations = stats.data["data"][TieringOffloadingMetrics.PROMOTION_LATENCY]
         assert len(observations[("1:p2p", "success")]) == 1
+
+
+def test_unwritten_p2p_success_does_not_publish_reused_chunk(manager_lock):
+    """A successful P2P load that does not overwrite its destination is not a hit.
+
+    Reused primary chunks still hold the previous request's bytes. The peer's
+    ``TransferDone(success=True)`` publishes them only when that buffer was
+    actually written. A full overwrite is a hit; no write, or a write that
+    stops after the first half of the chunk, is not.
+    """
+    from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+
+    block_len = 64
+    num_chunks = 3
+    poison, payload, prefix_byte = 0x11, 0x22, 0x33
+    region = _mock_mmap_region(num_chunks, row_bytes=block_len)
+    primary = CPUPrimaryTierOffloadingManager(num_chunks=num_chunks, mmap_region=region)
+    kv = primary.get_kv_memoryview()
+    assert kv.strides is not None
+    filler = ReqContext(req_id="filler")
+    filler_keys = [OffloadKey(f"old-{i}".encode()) for i in range(num_chunks)]
+    prepared = primary.prepare_write(filler_keys, filler)
+    assert prepared is not None
+    assert isinstance(prepared.store_spec, CPULoadStoreSpec)
+    _fill_chunks(kv, prepared.store_spec.chunk_ids, poison)
+    primary.complete_write(filler_keys, filler, success=False)
+
+    p2p = _make_manager(manager_lock)
+    # Production passes this same buffer in as the primary KV view.
+    p2p._primary_kv_view = kv
+    p2p._block_size_bytes = kv.strides[0]
+    tiering = TieringOffloadingManager(
+        lock=manager_lock,
+        primary_tier=primary,
+        secondary_tiers=[p2p],
+        tier_poll_interval_s=0.0,
+    )
+    peer = "10.0.0.1:8000"
+    session = _FakeSession(peer_id=peer)
+    p2p._sessions[peer] = session
+    p2p._control = SimpleNamespace(poll=lambda: [])
+
+    def alloc(keys, ctx):
+        return tiering._promotion_allocation(0, keys, ctx)
+
+    reported: list[JobResult] = []
+    finish = p2p.get_finished_jobs
+
+    def capture():
+        found = list(finish())
+        reported.extend(found)
+        return found
+
+    p2p.get_finished_jobs = capture  # type: ignore[method-assign]
+
+    def run(job_id: int, name: str, *, write: bool = False, prefix: bool = False):
+        key = OffloadKey(name.encode())
+        ctx = _req_context(_remote_prefiller_kv_params(kv_request_id=name), req_id=name)
+        tiering.on_new_request(ctx)
+        job = TieringTransferJob(
+            job_id=job_id,
+            keys=[key],
+            is_promotion=True,
+            req_context=ctx,
+            alloc_fn=alloc,
+        )
+        tiering._register_job(job, tier_idx=0)
+        p2p.submit_load(job)
+        if write or prefix:
+            _fill_chunks(
+                kv,
+                job.chunk_ids,
+                prefix_byte if prefix else payload,
+                prefix=prefix,
+            )
+        session._loads.append(
+            LoadResult(job_id=job_id, kv_request_id=name, success=True)
+        )
+        tiering._process_finished_jobs()
+        return key, ctx, int(job.chunk_ids[0])
+
+    written_key, written_ctx, written_id = run(1, "written", write=True)
+    flat = kv.cast("B")
+    written = bytes(flat[written_id * block_len : (written_id + 1) * block_len])
+    assert written == bytes([payload]) * block_len
+    assert primary.lookup(written_key, written_ctx) is LookupResult.HIT
+
+    bare_key, bare_ctx, bare_id = run(2, "bare")
+    bare = bytes(flat[bare_id * block_len : (bare_id + 1) * block_len])
+    # Both ends hold the pre-fetch token; the previous request is in between.
+    assert bare[8:-8] == bytes([poison]) * (block_len - 16)
+    assert primary.lookup(bare_key, bare_ctx) is LookupResult.MISS
+
+    prefix_key, prefix_ctx, prefix_id = run(3, "prefix", prefix=True)
+    row = bytes(flat[prefix_id * block_len : (prefix_id + 1) * block_len])
+    assert row[: block_len // 2] == bytes([prefix_byte]) * (block_len // 2)
+    assert primary.lookup(prefix_key, prefix_ctx) is LookupResult.MISS
+
+    assert {result.job_id: result.success for result in reported} == {
+        1: True,
+        2: False,
+        3: False,
+    }
 
 
 def test_pd_partial_promotion_does_not_refetch_tail(manager_lock):
@@ -1816,18 +1946,51 @@ class _LoopbackConnection:
         self._closed = True
 
 
+# base_addr -> KV view, so a fake RDMA write can land in the peer's chunks.
+_BOUND_KV_VIEWS: dict[int, memoryview] = {}
+
+
+def _copy_chunk(src: memoryview, src_idx: int, dst: memoryview, dst_idx: int) -> None:
+    """Copy one chunk, using each view's own row stride."""
+    src_stride = src.strides[0]
+    dst_stride = dst.strides[0]
+    src_flat = src if src.ndim == 1 and src.format == "B" else src.cast("B")
+    dst_flat = dst if dst.ndim == 1 and dst.format == "B" else dst.cast("B")
+    src_off = src_idx * src_stride
+    dst_off = dst_idx * dst_stride
+    n = min(src_stride, dst_stride)
+    if n <= 0:
+        return
+    dst_flat[dst_off : dst_off + n] = src_flat[src_off : src_off + n]
+    if dst_stride > n:
+        tail = min(n, 8)
+        end = dst_off + dst_stride
+        dst_flat[end - tail : end] = src_flat[src_off : src_off + tail]
+
+
 class _FakeData:
     """Minimal NIXL fake that lets matched transfers complete on the next poll."""
 
-    def __init__(self, local_id: str) -> None:
+    def __init__(self, local_id: str, view: memoryview | None = None) -> None:
         self._local_id = local_id
         self.block_len = 4096
         self.base_addr = 0x1000
         self.num_blocks = 16
         self.config_fingerprint = ""
+        self._view: memoryview | None = None
         self._remote_peers: dict[str, dict] = {}
         self._inflight_done: list[int] = []
         self._next_id = 0
+        if view is not None:
+            self.bind_view(view)
+
+    def bind_view(self, view: memoryview) -> None:
+        self._view = view
+        self.base_addr = id(view)
+        _BOUND_KV_VIEWS[self.base_addr] = view
+        if view.ndim >= 2 and view.strides is not None:
+            self.block_len = view.strides[0]
+            self.num_blocks = view.shape[0]
 
     def get_agent_metadata(self) -> bytes:
         return f"meta-{self._local_id}".encode()
@@ -1856,6 +2019,10 @@ class _FakeData:
     def write_blocks(self, peer_id, local_idxs, remote_idxs):
         if peer_id not in self._remote_peers:
             return None
+        dst = _BOUND_KV_VIEWS.get(self._remote_peers[peer_id]["base_addr"])
+        if dst is not None and self._view is not None:
+            for src_idx, dst_idx in zip(local_idxs, remote_idxs):
+                _copy_chunk(self._view, int(src_idx), dst, int(dst_idx))
         tid = self._next_id
         self._next_id += 1
         self._inflight_done.append(tid)
@@ -1896,8 +2063,8 @@ def _build_paired_managers(
 
     mgr_a._control = ctrl_a
     mgr_b._control = ctrl_b
-    mgr_a._data = _FakeData(mgr_a._local_id)
-    mgr_b._data = _FakeData(mgr_b._local_id)
+    mgr_a._data = _FakeData(mgr_a._local_id, mgr_a._primary_kv_view)
+    mgr_b._data = _FakeData(mgr_b._local_id, mgr_b._primary_kv_view)
 
     return mgr_a, mgr_b
 
@@ -2084,7 +2251,7 @@ class TestBidirectionalManager:
                 mgr = _make_manager()
                 mgr._control, port = _make_transport()
                 mgr._local_id = f"127.0.0.1:{port}"
-                mgr._data = _FakeData(mgr._local_id)
+                mgr._data = _FakeData(mgr._local_id, mgr._primary_kv_view)
                 managers.append(mgr)
                 monitors.append(
                     mgr._control._router.get_monitor_socket(zmq.EVENT_DISCONNECTED)  # type: ignore[attr-defined]
@@ -2192,12 +2359,14 @@ class TestBidirectionalManager:
             )
         )
 
-        # 3. Both sides submit loads.
+        # 3. Both sides submit loads into a different chunk from the one
+        # they are serving. One buffer plays both roles here, and the load
+        # stamps its destination before the peer's write.
         mgr_a.submit_load(
             _job_metadata(
                 job_id=101,
                 keys=[OffloadKey(b"b-block")],
-                chunk_ids=[0],
+                chunk_ids=[1],
                 kv_params=a_decoder_params,
             )
         )
@@ -2205,7 +2374,7 @@ class TestBidirectionalManager:
             _job_metadata(
                 job_id=201,
                 keys=[OffloadKey(b"a-block")],
-                chunk_ids=[0],
+                chunk_ids=[1],
                 kv_params=b_decoder_params,
             )
         )
@@ -3877,16 +4046,20 @@ def drain_peers(monkeypatch, drain_transports, manager_lock, request):
         manager_module, "ZmqTransport", lambda local_id, *_: controls[local_id]
     )
     transports = iter(drain_transports)
-    monkeypatch.setattr(
-        manager_module, "NixlTransport", lambda *_, **__: next(transports)
-    )
+
+    def fake_nixl(_name, view, *_args, **_kwargs):
+        transport = next(transports)
+        transport.bind_view(view)
+        return transport
+
+    monkeypatch.setattr(manager_module, "NixlTransport", fake_nixl)
     spec = CPUOffloadingSpec(make_offloading_config())
     second_spec = CPUOffloadingSpec(make_offloading_config())
     second_spec.async_init = getattr(request, "param", False)
     peers = [
         P2PSecondaryTierManager(
             peer_spec,
-            _parent_ctx(memoryview(bytearray(65536)), manager_lock),
+            _parent_ctx(_kv_view(), manager_lock),
             host=host,
             port=port,
         )
@@ -4278,7 +4451,9 @@ def test_pd_terminal_rejects_late_stores(monkeypatch, lookup_clock, park_before_
 
     monkeypatch.setattr(manager_module, "ZmqTransport", make_control)
     monkeypatch.setattr(
-        manager_module, "NixlTransport", lambda name, view, **kw: _FakeData(name)
+        manager_module,
+        "NixlTransport",
+        lambda name, view, **kw: _FakeData(name, view),
     )
     init_none_hash(sha256)
     spec = CPUOffloadingSpec(make_offloading_config())
@@ -4670,6 +4845,8 @@ class TestFailedRequestIsolation:
         mgr, session, conn, ctx_a, ctx_b, _ = self._shared_kv_id_double_fetch(caplog)
         mgr.on_request_finished(ctx_b)
         results = list(mgr.get_finished_jobs())
+        # The in-flight load's destination was written; only the flag is left.
+        _fill_chunks(mgr._primary_kv_view, [0], 0x3C)
         conn.enqueue(
             {
                 TYPE_KEY: TransferDoneMsg.TYPE,
