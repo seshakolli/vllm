@@ -8,6 +8,7 @@ Owns transports and a single bidirectional P2PSession per remote peer.
 from __future__ import annotations
 
 import contextlib
+import secrets
 import time
 import uuid
 from collections.abc import Iterable, Sequence
@@ -225,6 +226,71 @@ class _UnboundStoreBatch:
     submitted_at: float = field(default_factory=time.monotonic)
 
 
+# Planted at both ends of every destination chunk before a fetch. Short
+# enough to write on the scheduler thread; two copies so a transfer that
+# stops partway through the chunk leaves one intact.
+_LOAD_WITNESS_LEN = 8
+
+
+def _u8_view(view: memoryview) -> memoryview:
+    if view.ndim == 1 and view.format == "B":
+        return view
+    return view.cast("B")
+
+
+def _witness_spans(block_len: int) -> tuple[tuple[int, int], ...]:
+    """Byte ranges of the token inside one chunk, relative to its start."""
+    n = min(_LOAD_WITNESS_LEN, block_len)
+    if n <= 0:
+        return ()
+    if block_len >= n * 2:
+        return ((0, n), (block_len - n, block_len))
+    return ((0, n),)
+
+
+@dataclass(slots=True)
+class _LoadWitness:
+    """Token planted in one load's destination chunks before the fetch."""
+
+    token: bytes
+    chunk_ids: tuple[int, ...]
+
+
+def _plant_witness(
+    view: memoryview,
+    chunk_ids: tuple[int, ...],
+    block_len: int,
+    token: bytes,
+) -> None:
+    spans = _witness_spans(block_len)
+    if not spans:
+        return
+    flat = _u8_view(view)
+    head = token[: spans[0][1] - spans[0][0]]
+    for chunk_id in chunk_ids:
+        base = chunk_id * block_len
+        for start, end in spans:
+            flat[base + start : base + end] = head
+
+
+def _witness_intact(view: memoryview, witness: _LoadWitness, block_len: int) -> bool:
+    """True when any planted token is still present.
+
+    An empty span cannot show a write, so it counts as intact.
+    """
+    spans = _witness_spans(block_len)
+    if not spans:
+        return True
+    flat = _u8_view(view)
+    head = witness.token[: spans[0][1] - spans[0][0]]
+    for chunk_id in witness.chunk_ids:
+        base = chunk_id * block_len
+        for start, end in spans:
+            if bytes(flat[base + start : base + end]) == head:
+                return True
+    return False
+
+
 class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
     """Secondary tier for P2P KV cache sharing.
 
@@ -435,6 +501,10 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         # only marks its owning engine request even if two live requests share
         # (session, kv_request_id).
         self._load_job_to_req_id: dict[int, str] = {}
+        # job_id -> token planted in that load's destination chunks. Popped
+        # when the load settles. A success whose token is still present did
+        # not overwrite the reused primary memory.
+        self._load_witnesses: dict[int, _LoadWitness] = {}
         # Synthetic lookup ctxs from reaped sessions still owing a
         # ``parent.on_request_finished`` (the session's failed_serves). The
         # dead session had no parent handle at teardown; these are flushed
@@ -668,6 +738,27 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             len(block_ids),
         )
 
+    def _plant_load_witness(self, job_id: int, chunk_ids: Iterable[int]) -> None:
+        ids = tuple(int(chunk_id) for chunk_id in chunk_ids)
+        token = secrets.token_bytes(_LOAD_WITNESS_LEN)
+        _plant_witness(self._primary_kv_view, ids, self._block_size_bytes, token)
+        self._load_witnesses[job_id] = _LoadWitness(token, ids)
+
+    def _load_reported_success(self, job_id: int, success: bool) -> bool:
+        """Credit success only when the destination chunks were overwritten."""
+        witness = self._load_witnesses.pop(job_id, None)
+        if witness is None or not success:
+            return success
+        if _witness_intact(self._primary_kv_view, witness, self._block_size_bytes):
+            logger.warning(
+                "P2P %s: load job_id=%d reported success but a destination "
+                "chunk was not written; failing the load",
+                self._local_id,
+                job_id,
+            )
+            return False
+        return True
+
     @override
     def submit_load(self, job_metadata: TransferJob) -> None:
         if not self._request_is_ready(job_metadata.req_context):
@@ -747,6 +838,10 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             session.ready,
         )
         self._load_job_to_req_id[job_id] = req_id
+        # The peer's TransferDone success flag is not evidence these reused
+        # chunks were written. Planting a token here, and rejecting success
+        # while it remains, avoids a blocking zero of the whole chunk.
+        self._plant_load_witness(job_id, block_ids)
         session.request_blocks(job_id, kv_request_id, keys, block_ids)
         if request is not None and not source.do_probe:
             request.pd_fetch_submitted = True
@@ -1020,6 +1115,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             close_result = session.close()
             for job_id in close_result.failed_jobs:
                 self._load_job_to_req_id.pop(job_id, None)
+                self._load_witnesses.pop(job_id, None)
                 self._finished_jobs.append(JobResult(job_id=job_id, success=False))
             for job_id in close_result.failed_stores:
                 self._finished_jobs.append(JobResult(job_id=job_id, success=False))
@@ -1253,6 +1349,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             close_result = session.close()
             for job_id in close_result.failed_jobs:
                 self._load_job_to_req_id.pop(job_id, None)
+                self._load_witnesses.pop(job_id, None)
                 self._finished_jobs.append(JobResult(job_id=job_id, success=False))
             for job_id in close_result.failed_stores:
                 self._finished_jobs.append(JobResult(job_id=job_id, success=False))
@@ -1303,14 +1400,15 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             result = session.poll()
             for lr in result.loads:
                 owner_req_id = self._load_job_to_req_id.pop(lr.job_id, None)
+                success = self._load_reported_success(lr.job_id, lr.success)
                 self._finished_jobs.append(
                     JobResult(
                         job_id=lr.job_id,
-                        success=lr.success,
+                        success=success,
                         deferred_release=lr.deferred_release,
                     )
                 )
-                if not lr.success and not lr.request_finished:
+                if not success and not lr.request_finished:
                     if owner_req_id is not None:
                         if owner_req_id in self._fetching:
                             self._failed_req_ids.add(owner_req_id)
@@ -1390,6 +1488,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         self._kv_to_session.clear()
         self._fetching.clear()
         self._load_job_to_req_id.clear()
+        self._load_witnesses.clear()
         self._failed_req_ids.clear()
         # Surface buffered store jobs as failed so the engine doesn't
         # leak them; the manager is going away after this call.
