@@ -514,6 +514,34 @@ def test_sync_load_budget_is_disabled_for_mamba_models(mamba: bool):
     assert scheduler_config.sync_load_budget_bytes == (0 if mamba else 1 << 30)
 
 
+def test_deferred_lookup_timeout_defaults_and_rejects_negative():
+    kv_cache_config = as_single_stage(_make_kv_cache_config())
+    default_config = SchedulerOffloadConfig.from_spec(
+        MockOffloadingSpec(
+            build_offloading_config(_make_vllm_config(), kv_cache_config)
+        ),
+        _make_vllm_config(),
+        kv_cache_config,
+    )
+    assert default_config.deferred_lookup_timeout_seconds == 1800
+
+    override = _make_vllm_config(extra_config={"deferred_lookup_timeout_seconds": 12.5})
+    scheduler_config = SchedulerOffloadConfig.from_spec(
+        MockOffloadingSpec(build_offloading_config(override, kv_cache_config)),
+        override,
+        kv_cache_config,
+    )
+    assert scheduler_config.deferred_lookup_timeout_seconds == 12.5
+
+    negative = _make_vllm_config(extra_config={"deferred_lookup_timeout_seconds": -1})
+    with pytest.raises(ValueError, match="deferred_lookup_timeout_seconds"):
+        SchedulerOffloadConfig.from_spec(
+            MockOffloadingSpec(build_offloading_config(negative, kv_cache_config)),
+            negative,
+            kv_cache_config,
+        )
+
+
 def test_hisparse_offloads_only_indexer_group():
     host = make_kv_cache_group(
         ["source"],
@@ -1507,6 +1535,7 @@ def test_builtin_spec_accepts_shared_extra_config(spec_name):
         self_describing_kv_events=True,
         store_trigger="on_compute",
         sync_load_budget_bytes=1024,
+        deferred_lookup_timeout_seconds=1800,
     )
     assert spec.blocks_per_chunk == 2
     assert spec.access_mode.can_read and not spec.access_mode.can_write

@@ -469,6 +469,33 @@ class OffloadingConnectorScheduler(OffloadingParent):
             time.monotonic() - start_time,
         )
 
+    def _defer_matched_tokens(
+        self, req_status: RequestOffloadState
+    ) -> tuple[int | None, bool]:
+        """Keep deferring until the lookup timeout, then recompute.
+
+        A 0-hit miss is always safe: the request prefills from scratch and
+        does not issue a load. `0` disables the bound.
+        """
+        now = time.monotonic()
+        if req_status.deferred_lookup_start_time is None:
+            req_status.deferred_lookup_start_time = now
+        timeout = self.config.deferred_lookup_timeout_seconds
+        start_time = req_status.deferred_lookup_start_time
+        assert start_time is not None
+        if timeout <= 0 or now - start_time < timeout:
+            return None, False
+        logger.warning(
+            "KV offload lookup for request %s deferred for %.1fs "
+            "(timeout %.1fs, in-flight jobs %d); recomputing instead of waiting",
+            req_status.req.request_id,
+            now - start_time,
+            timeout,
+            len(req_status.transfer_jobs),
+        )
+        self._maybe_observe_lookup_async_delay(req_status)
+        return 0, False
+
     def _generate_job_id(self) -> int:
         job_id = self._job_counter
         self._job_counter += 1
@@ -1114,7 +1141,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 "Delaying request %s since it still has in-flight transfers",
                 request.request_id,
             )
-            return None, False
+            return self._defer_matched_tokens(req_status)
 
         req_status.num_locally_computed_tokens = num_computed_tokens
         req_status.last_max_num_new_tokens = max_num_new_tokens
@@ -1140,8 +1167,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 time.monotonic() - lookup_start,
             )
             if num_hit_tokens is None:
-                if req_status.deferred_lookup_start_time is None:
-                    req_status.deferred_lookup_start_time = lookup_start
+                num_hit_tokens, _ = self._defer_matched_tokens(req_status)
             else:
                 self._maybe_observe_lookup_async_delay(req_status)
         if num_hit_tokens == 0:

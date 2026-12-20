@@ -118,6 +118,9 @@ class SchedulerOffloadConfig(NamedTuple):
     retention_interval: int | None = None
     dcp_world_size: int = 1
     sync_load_budget_bytes: int = 0
+    # Seconds a deferred lookup may stall admission before the connector
+    # treats it as a miss and the request recomputes. 0 disables the bound.
+    deferred_lookup_timeout_seconds: float = 1800.0
     # KV bytes per token on one worker, summed over the offloaded groups.
     kv_bytes_per_token: int = 0
 
@@ -264,6 +267,15 @@ class SchedulerOffloadConfig(NamedTuple):
             )
             sync_load_budget_bytes = 0
 
+        deferred_lookup_timeout_seconds = float(
+            spec.extra_config.get("deferred_lookup_timeout_seconds", 1800)
+        )
+        if deferred_lookup_timeout_seconds < 0:
+            raise ValueError(
+                "deferred_lookup_timeout_seconds "
+                f"({deferred_lookup_timeout_seconds}) must be non-negative."
+            )
+
         return cls(
             num_workers=vllm_config.parallel_config.world_size,
             kv_group_configs=kv_group_configs,
@@ -275,6 +287,7 @@ class SchedulerOffloadConfig(NamedTuple):
             retention_interval=retention_interval,
             dcp_world_size=dcp_world_size,
             sync_load_budget_bytes=sync_load_budget_bytes,
+            deferred_lookup_timeout_seconds=deferred_lookup_timeout_seconds,
             # Sized for the pipeline stage with the most bytes per token.
             kv_bytes_per_token=max(
                 sum(
@@ -515,7 +528,7 @@ class RequestOffloadState:
         default_factory=list
     )
     # time.monotonic() of this request's first deferred offload lookup;
-    # None once consumed (observed) or while no lookup is pending.
+    # None once consumed (observed), expired, or while no lookup is pending.
     deferred_lookup_start_time: float | None = None
     # Fine-grained token boundary selected beyond the last complete offload
     # chunk. It is consumed when the corresponding load is scheduled.

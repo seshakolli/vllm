@@ -4318,6 +4318,173 @@ def test_scheduler_reports_lookup_async_delay_on_resolve(request_runner):
     assert reduced[f"{_ConnectorMetricName.LOOKUP_ASYNC_DELAY}_sum"] > 0
 
 
+def _step_waiting_scheduler(runner, steps: int) -> None:
+    request = runner.scheduler.requests["0"]
+    for _ in range(steps):
+        output = runner.scheduler.schedule()
+        assert request.request_id not in output.num_scheduled_tokens
+        assert request.status is RequestStatus.WAITING
+        assert any(
+            queued.request_id == request.request_id
+            for queued in runner.scheduler.waiting
+        )
+        assert not runner.scheduler.running
+
+
+def _admit_after_deferred_lookup_timeout(runner) -> None:
+    request = runner.scheduler.requests["0"]
+    output = runner.scheduler.schedule()
+    assert request.request_id in output.num_scheduled_tokens
+    assert request.status is RequestStatus.RUNNING
+    assert runner.scheduler.running == [request]
+
+
+def _freeze_offload_time(monkeypatch) -> list[float]:
+    now = [1_000.0]
+    monkeypatch.setattr(
+        scheduler_module, "time", SimpleNamespace(monotonic=lambda: now[0])
+    )
+    return now
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "lookup_result", [LookupResult.RETRY, LookupResult.HIT_PENDING]
+)
+def test_permanent_deferred_lookup_recomputes_after_timeout(
+    request_runner, monkeypatch, lookup_result
+):
+    """A lookup that never converges is admitted as a miss after the bound."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+        enable_prefix_caching=False,
+        extra_config_overrides={"deferred_lookup_timeout_seconds": 10},
+    )
+    runner.manager.lookup.return_value = lookup_result
+    runner.manager.commit_hits.side_effect = lambda keys, req_context: dict.fromkeys(
+        keys, CacheHitSource.HOST
+    )
+    runner.new_request(token_ids=[1] * 8)
+
+    now = _freeze_offload_time(monkeypatch)
+    _step_waiting_scheduler(runner, 3)
+    now[0] += 9
+    _step_waiting_scheduler(runner, 1)
+    now[0] += 1
+    _admit_after_deferred_lookup_timeout(runner)
+
+    req_status = runner.connector_scheduler._req_status["0"]
+    assert req_status.deferred_lookup_start_time is None
+    assert not req_status.load_sources
+
+
+@pytest.mark.cpu_test
+def test_orphaned_transfer_job_recomputes_after_timeout(request_runner, monkeypatch):
+    """A preempted request with a stuck store is readmitted after the bound."""
+    block_size = 4
+    blocks_per_chunk = 3
+    tokens_per_chunk = block_size * blocks_per_chunk
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=100,
+        async_scheduling=True,
+        blocks_per_chunk=blocks_per_chunk,
+        extra_config_overrides={"deferred_lookup_timeout_seconds": 10},
+    )
+    free_block_queue = runner.scheduler.kv_cache_manager.block_pool.free_block_queue
+    num_free_blocks_empty = free_block_queue.num_free_blocks
+    req_id = "0"
+    runner.new_request(token_ids=[0] * tokens_per_chunk * 2)
+    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger, **_: (
+        generate_store_output(keys)
+    )
+    runner.run(decoded_tokens=[0], complete_transfers=False)
+    runner.run(
+        decoded_tokens=[0] * (2 * tokens_per_chunk - block_size),
+        complete_transfers=False,
+    )
+
+    req_status = runner.connector_scheduler._req_status[req_id]
+    pending_store_jobs = set(req_status.transfer_jobs)
+    assert pending_store_jobs
+
+    free_block_queue.num_free_blocks = 0
+    preempt_output = runner.scheduler.schedule()
+    assert preempt_output.preempted_req_ids == {req_id}
+    free_block_queue.num_free_blocks = num_free_blocks_empty
+    assert runner.scheduler.reset_prefix_cache()
+    runner.manager.lookup.return_value = LookupResult.MISS
+
+    now = _freeze_offload_time(monkeypatch)
+    readmit_output = runner.scheduler.schedule()
+    assert readmit_output.num_scheduled_tokens == {}
+    assert req_status.transfer_jobs == pending_store_jobs
+    request = runner.scheduler.requests[req_id]
+    assert request.status is RequestStatus.PREEMPTED
+
+    now[0] += 10
+    output = runner.scheduler.schedule()
+    assert req_id in output.num_scheduled_tokens
+    assert request.status is RequestStatus.RUNNING
+    assert req_status.deferred_lookup_start_time is None
+    assert pending_store_jobs <= req_status.transfer_jobs
+
+
+@pytest.mark.cpu_test
+def test_deferred_lookup_timeout_zero_keeps_waiting(request_runner, monkeypatch):
+    """Setting the timeout to 0 preserves unbounded deferral."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+        enable_prefix_caching=False,
+        extra_config_overrides={"deferred_lookup_timeout_seconds": 0},
+    )
+    runner.manager.lookup.return_value = LookupResult.RETRY
+    runner.new_request(token_ids=[1] * 8)
+
+    now = _freeze_offload_time(monkeypatch)
+    _step_waiting_scheduler(runner, 3)
+    now[0] += 44 * 3600
+    _step_waiting_scheduler(runner, 3)
+
+    request = runner.scheduler.requests["0"]
+    hits, load_async = runner.connector_scheduler.get_num_new_matched_tokens(request, 0)
+    assert hits is None
+    assert load_async is False
+
+
+@pytest.mark.cpu_test
+def test_deferred_lookup_resolves_within_timeout(request_runner, monkeypatch):
+    """A lookup that converges before the bound still serves the offloaded hit."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+        enable_prefix_caching=False,
+        extra_config_overrides={"deferred_lookup_timeout_seconds": 10},
+    )
+    runner.manager.lookup.return_value = LookupResult.RETRY
+    runner.manager.commit_hits.side_effect = lambda keys, req_context: dict.fromkeys(
+        keys, CacheHitSource.HOST
+    )
+    runner.new_request(token_ids=[1] * 8)
+
+    now = _freeze_offload_time(monkeypatch)
+    _step_waiting_scheduler(runner, 1)
+    now[0] += 5
+    runner.manager.lookup.return_value = LookupResult.HIT
+    request = runner.scheduler.requests["0"]
+    runner.scheduler.schedule()
+    # Async load: the hit is accepted, then the request waits for the transfer.
+    assert request.status is RequestStatus.WAITING_FOR_REMOTE_KVS
+    req_status = runner.connector_scheduler._req_status["0"]
+    assert req_status.deferred_lookup_start_time is None
+    assert req_status.load_sources
+
+
 def test_refresh_request_resolves_deferred_lookup(request_runner):
     """An off-step refresh turns a deferred lookup into a committed hit."""
     runner = request_runner(
@@ -7654,10 +7821,16 @@ def test_pending_transfer_defers_prefix_lookup():
     group_state = SimpleNamespace(block_ids=[1, 2, 3])
     req_status = cast(
         RequestOffloadState,
-        SimpleNamespace(group_states=[group_state], transfer_jobs={123}),
+        SimpleNamespace(
+            group_states=[group_state],
+            transfer_jobs={123},
+            deferred_lookup_start_time=None,
+            req=request,
+        ),
     )
     scheduler._req_status = {request.request_id: req_status}
     scheduler._store_handlers = {}
+    scheduler.config = SimpleNamespace(deferred_lookup_timeout_seconds=1800)
 
     matched_tokens, is_async = scheduler.get_num_new_matched_tokens(
         request,
